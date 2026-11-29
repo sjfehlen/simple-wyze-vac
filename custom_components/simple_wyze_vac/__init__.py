@@ -100,6 +100,14 @@ def _patch_wyze_sdk_ssl() -> str | None:
     return temp_bundle_path
 
 
+
+def _safe_remaining(supply):
+    """Return remaining hours, or None if the vacuum reports no usage data."""
+    try:
+        return supply.remaining
+    except TypeError:
+        return None
+
 async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Hello World from a config entry."""
     await hass.async_add_executor_job(_patch_wyze_sdk_ssl)
@@ -154,9 +162,9 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> boo
             "model": device.product.model,
             "name": device.nickname,
             "suction": vac_info.clean_level.describe(),
-            "filter": vac_info.supplies.filter.remaining,
-            "main_brush": vac_info.supplies.main_brush.remaining,
-            "side_brush": vac_info.supplies.side_brush.remaining,
+            "filter": _safe_remaining(vac_info.supplies.filter),
+            "main_brush": _safe_remaining(vac_info.supplies.main_brush),
+            "side_brush": _safe_remaining(vac_info.supplies.side_brush),
             "room_manager": room_manager,
             "battery": WyzeBattery(vac_info.voltage)
         }
