@@ -16,7 +16,8 @@ from .const import (
     DOMAIN,
     CONF_POLLING,
     CONF_TOTP,
-    CONF_KEY_ID
+    CONF_KEY_ID,
+    CONF_ACTIVE_SCAN_INTERVAL
 )
 
 from wyze_sdk import Client
@@ -84,6 +85,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             step_id="init",
             data_schema=vol.Schema({
                 vol.Optional(CONF_POLLING, default=poll_default): bool,
-                vol.Optional(CONF_SCAN_INTERVAL, default=self._config_entry.options.get(CONF_SCAN_INTERVAL)): str
+                vol.Optional(CONF_SCAN_INTERVAL, default=self._config_entry.options.get(CONF_SCAN_INTERVAL)): str,
+                vol.Optional(CONF_ACTIVE_SCAN_INTERVAL, default=self._config_entry.options.get(CONF_ACTIVE_SCAN_INTERVAL, "00:01:00")): str
             }),
         )

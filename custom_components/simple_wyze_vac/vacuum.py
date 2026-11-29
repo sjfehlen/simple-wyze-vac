@@ -10,7 +10,7 @@ import voluptuous as vol
 
 from .const import CONF_TOTP, WYZE_VACUUMS, WYZE_USERNAME, WYZE_PASSWORD, \
                    DOMAIN, \
-                   CONF_POLLING, WYZE_SCAN_INTERVAL, CONF_KEY_ID, CONF_API_KEY
+                   CONF_POLLING, WYZE_SCAN_INTERVAL, WYZE_ACTIVE_SCAN_INTERVAL, CONF_KEY_ID, CONF_API_KEY
 
 from wyze_sdk.models.devices import VacuumMode, VacuumSuctionLevel
 from wyze_sdk.errors import WyzeApiError, WyzeClientNotConnectedError
@@ -51,9 +51,11 @@ except (ImportError, AttributeError):
 
 _LOGGER = logging.getLogger(__name__)
 
-# While the vacuum is actively cleaning (or returning/paused) poll Wyze this often,
-# regardless of the configured scan interval. Idle/docked uses the configured interval.
-ACTIVE_SCAN_INTERVAL = timedelta(seconds=60)
+# While the vacuum is actively cleaning (or returning/paused) poll Wyze at the
+# configurable "active" interval (default 60s, floor 30s to protect Wyze rate
+# limits). Idle/docked uses the regular scan interval.
+DEFAULT_ACTIVE_SCAN_INTERVAL = timedelta(seconds=60)
+MIN_ACTIVE_SCAN_INTERVAL = timedelta(seconds=30)
 ACTIVE_ACTIVITIES = (VacuumActivity.CLEANING, VacuumActivity.RETURNING, VacuumActivity.PAUSED)
 
 FAN_SPEEDS = [VacuumSuctionLevel.QUIET.describe(),
@@ -71,17 +73,26 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
     client = hass.data[DOMAIN][config_entry.entry_id]
     
-    if isinstance(hass.data[WYZE_SCAN_INTERVAL], timedelta):
-        scan_interval = hass.data[WYZE_SCAN_INTERVAL]
-    elif isinstance(hass.data[WYZE_SCAN_INTERVAL], str):
-        t = datetime.strptime(hass.data[WYZE_SCAN_INTERVAL],"%H:%M:%S")
-        scan_interval = timedelta(hours=t.hour, minutes=t.minute, seconds=t.second)
-    else:
-        scan_interval = timedelta(hours=4)
+    def parse_interval(value, default):
+        if isinstance(value, timedelta):
+            return value
+        if isinstance(value, str):
+            try:
+                t = datetime.strptime(value, "%H:%M:%S")
+                return timedelta(hours=t.hour, minutes=t.minute, seconds=t.second)
+            except ValueError:
+                _LOGGER.warn(f"Invalid interval '{value}', expected HH:MM:SS. Using {default}.")
+        return default
+
+    scan_interval = parse_interval(hass.data[WYZE_SCAN_INTERVAL], timedelta(hours=4))
+    active_scan_interval = max(
+        parse_interval(hass.data.get(WYZE_ACTIVE_SCAN_INTERVAL), DEFAULT_ACTIVE_SCAN_INTERVAL),
+        MIN_ACTIVE_SCAN_INTERVAL,
+    )
 
     vacs = []
     for pl in hass.data[WYZE_VACUUMS]:
-        vacs.append(WyzeVac(client, pl, username, password, key_id, api_key, totp, polling, scan_interval))
+        vacs.append(WyzeVac(client, pl, username, password, key_id, api_key, totp, polling, scan_interval, active_scan_interval))
 
     def refresh(event_time):
         """Refresh"""
@@ -91,7 +102,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     if polling:
         # Tick at the faster active interval; async_update decides whether a real
         # poll is due, based on whether the vacuum is currently active.
-        config_entry.async_on_unload(async_track_time_interval(hass, refresh, min(scan_interval, ACTIVE_SCAN_INTERVAL)))
+        config_entry.async_on_unload(async_track_time_interval(hass, refresh, min(scan_interval, active_scan_interval)))
 
     async_add_entities(vacs, True)
 
@@ -107,7 +118,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
 class WyzeVac(StateVacuumEntity):
 
-    def __init__(self, client, pl, username, password, key_id, api_key, totp, polling, scan_interval):
+    def __init__(self, client, pl, username, password, key_id, api_key, totp, polling, scan_interval, active_scan_interval=DEFAULT_ACTIVE_SCAN_INTERVAL):
         self._client = client
         self._vac_mac = pl["mac"]
         self._model = pl["model"]
@@ -142,6 +153,7 @@ class WyzeVac(StateVacuumEntity):
         self._last_update = datetime(1970,1,1)
 
         self._scan_interval = scan_interval
+        self._active_scan_interval = active_scan_interval
         global SCAN_INTERVAL
         SCAN_INTERVAL = self._scan_interval
         if self._polling:
@@ -337,7 +349,7 @@ class WyzeVac(StateVacuumEntity):
         # tick because of timer jitter.
         interval = self._scan_interval
         if self._last_mode in ACTIVE_ACTIVITIES:
-            interval = min(interval, ACTIVE_SCAN_INTERVAL)
+            interval = min(interval, self._active_scan_interval)
         if not self._force_update and self._polling and self._last_update.timestamp() + interval.total_seconds() - 2 > cur_time.timestamp():
             _LOGGER.debug(f"Last update was {self._last_update}; {interval} has not passed yet. Not updating.")
             return

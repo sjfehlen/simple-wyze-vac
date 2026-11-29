@@ -32,7 +32,9 @@ from .const import (
     WYZE_USERNAME, 
     WYZE_PASSWORD, 
     CONF_POLLING, 
-    WYZE_SCAN_INTERVAL
+    WYZE_SCAN_INTERVAL,
+    WYZE_ACTIVE_SCAN_INTERVAL,
+    CONF_ACTIVE_SCAN_INTERVAL
 )
 
 
@@ -133,6 +135,7 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> boo
     hass.data[CONF_TOTP] = totp
     hass.data[CONF_POLLING] = entry.options.get(CONF_POLLING)
     hass.data[WYZE_SCAN_INTERVAL] = entry.options.get(CONF_SCAN_INTERVAL)
+    hass.data[WYZE_ACTIVE_SCAN_INTERVAL] = entry.options.get(CONF_ACTIVE_SCAN_INTERVAL)
 
     device_list = await hass.async_add_executor_job(client.vacuums.list)
     for device in device_list:

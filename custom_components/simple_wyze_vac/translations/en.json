@@ -25,7 +25,8 @@
                 "title": "Simple Wyze Vac Options",
                 "data": {
                   "poll": "Enable polling (True/False)",
-                  "scan_interval": "HH:MM:SS"
+                  "scan_interval": "Idle/docked poll interval (HH:MM:SS)",
+                  "active_scan_interval": "Poll interval while cleaning (HH:MM:SS, minimum 00:00:30)"
                 }
             }
         }
