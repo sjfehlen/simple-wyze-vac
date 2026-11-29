@@ -27,9 +27,9 @@ from homeassistant.components.vacuum import (
 )
 
 SUPPORT_WYZE = (
-    VacuumEntityFeature.CLEAN_SPOT |
+    # CLEAN_SPOT and LOCATE are intentionally not advertised: wyze_sdk has no
+    # spot-clean or locate call, so the buttons would do nothing.
     VacuumEntityFeature.FAN_SPEED |
-    VacuumEntityFeature.LOCATE |
     VacuumEntityFeature.MAP |
     VacuumEntityFeature.PAUSE |
     VacuumEntityFeature.RETURN_HOME |
