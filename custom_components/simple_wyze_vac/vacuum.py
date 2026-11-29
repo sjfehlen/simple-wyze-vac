@@ -36,8 +36,18 @@ SUPPORT_WYZE = (
     VacuumEntityFeature.SEND_COMMAND |
     VacuumEntityFeature.START |
     VacuumEntityFeature.STOP |
-    VacuumEntityFeature.STATE 
+    VacuumEntityFeature.STATE
 )
+
+# Native "clean by HA area" support (vacuum.clean_area) needs a recent HA core.
+# Guard the imports so the integration still loads on versions without it.
+try:
+    from homeassistant.components.vacuum import Segment
+    SUPPORT_WYZE |= VacuumEntityFeature.CLEAN_AREA
+    HAS_SEGMENTS = True
+except (ImportError, AttributeError):
+    Segment = None
+    HAS_SEGMENTS = False
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -477,6 +487,34 @@ class WyzeVac(StateVacuumEntity):
         else:
             await self.async_start()
         
+    async def _get_wyze_rooms(self):
+        """Return the rooms of all maps known to the vacuum, reconnecting once on failure."""
+        try:
+            map_info = await self.hass.async_add_executor_job(lambda: self._client.vacuums.get_maps(device_mac=self._vac_mac))
+        except (WyzeApiError, WyzeClientNotConnectedError):
+            _LOGGER.warn("Received WyzeApiError")
+            await self.get_new_client()
+            map_info = await self.hass.async_add_executor_job(lambda: self._client.vacuums.get_maps(device_mac=self._vac_mac))
+        rooms = []
+        for map_sum in map_info:
+            rooms = rooms + (map_sum.rooms or [])
+        return rooms
+
+    async def async_get_segments(self):
+        """Return the vacuum's rooms as HA segments, for mapping to HA areas."""
+        rooms = await self._get_wyze_rooms()
+        return [Segment(id=str(room.id), name=room.name) for room in rooms]
+
+    async def async_clean_segments(self, segment_ids, **kwargs):
+        """Clean the given segments (called by vacuum.clean_area)."""
+        rooms = await self._get_wyze_rooms()
+        wanted = {str(segment_id) for segment_id in segment_ids}
+        target_rooms = [room.name for room in rooms if str(room.id) in wanted]
+        if not target_rooms:
+            _LOGGER.warn(f"No Wyze rooms match segment ids {segment_ids}")
+            return
+        await self.sweep_rooms(target_rooms)
+
     async def sweep_rooms_wrapper(self, rooms):
         for room in self._room_manager.rooms.keys():
             self._room_manager.rooms[room] = False
