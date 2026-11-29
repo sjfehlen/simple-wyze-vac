@@ -51,6 +51,11 @@ except (ImportError, AttributeError):
 
 _LOGGER = logging.getLogger(__name__)
 
+# While the vacuum is actively cleaning (or returning/paused) poll Wyze this often,
+# regardless of the configured scan interval. Idle/docked uses the configured interval.
+ACTIVE_SCAN_INTERVAL = timedelta(seconds=60)
+ACTIVE_ACTIVITIES = (VacuumActivity.CLEANING, VacuumActivity.RETURNING, VacuumActivity.PAUSED)
+
 FAN_SPEEDS = [VacuumSuctionLevel.QUIET.describe(),
             VacuumSuctionLevel.STANDARD.describe(),
             VacuumSuctionLevel.STRONG.describe()]
@@ -84,7 +89,9 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             vac.schedule_update_ha_state(force_refresh=True)
 
     if polling:
-        config_entry.async_on_unload(async_track_time_interval(hass ,refresh, scan_interval))
+        # Tick at the faster active interval; async_update decides whether a real
+        # poll is due, based on whether the vacuum is currently active.
+        config_entry.async_on_unload(async_track_time_interval(hass, refresh, min(scan_interval, ACTIVE_SCAN_INTERVAL)))
 
     async_add_entities(vacs, True)
 
@@ -326,10 +333,13 @@ class WyzeVac(StateVacuumEntity):
 
     async def async_update(self):
         cur_time = datetime.now()
-        if not self._force_update and self._polling and self._last_update.timestamp() + self._scan_interval.total_seconds() > cur_time.timestamp():
-            _LOGGER.debug(f"self._scan_interval is bugged? The last update was {self._last_update} which {self._scan_interval}({SCAN_INTERVAL}) hasn't passed. Not updating.")
-            _LOGGER.debug(f"Please reload this component.")
-            await asyncio.sleep(1)
+        # Poll faster while the vacuum is active; the 2s slack avoids skipping a
+        # tick because of timer jitter.
+        interval = self._scan_interval
+        if self._last_mode in ACTIVE_ACTIVITIES:
+            interval = min(interval, ACTIVE_SCAN_INTERVAL)
+        if not self._force_update and self._polling and self._last_update.timestamp() + interval.total_seconds() - 2 > cur_time.timestamp():
+            _LOGGER.debug(f"Last update was {self._last_update}; {interval} has not passed yet. Not updating.")
             return
         
         _LOGGER.debug(f"Updating now {self._last_update}")
