@@ -19,6 +19,7 @@ from wyze_sdk import Client
 from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.components.vacuum.const import VacuumActivity
+from . import _safe_remaining
 
 from homeassistant.components.vacuum import (
     StateVacuumEntity,
@@ -350,9 +351,9 @@ class WyzeVac(StateVacuumEntity):
         self._fan_speed = vacuum.clean_level.describe()
 
         # Update filter information
-        self._filter = vacuum.supplies.filter.remaining
-        self._main_brush = vacuum.supplies.main_brush.remaining
-        self._side_brush = vacuum.supplies.side_brush.remaining
+        self._filter = _safe_remaining(vacuum.supplies.filter)
+        self._main_brush = _safe_remaining(vacuum.supplies.main_brush)
+        self._side_brush = _safe_remaining(vacuum.supplies.side_brush)
 
         self._last_update = cur_time
 
