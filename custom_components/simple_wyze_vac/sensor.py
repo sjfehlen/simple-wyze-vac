@@ -15,7 +15,7 @@ async def async_setup_entry(
         [BatterySensor(pl["name"]+"_battery",
                        wyze_battery=pl["battery"],
                        state=None,
-                       device_name=pl["name"]+"_battery",
+                       device_name=pl["name"],
                        device_class=SensorDeviceClass.BATTERY,
                        unit_of_measurement=PERCENTAGE) for pl in hass.data[WYZE_VACUUMS]]
     )
@@ -24,8 +24,9 @@ class BatterySensor(SensorEntity):
     """Representation of a Demo sensor."""
 
     _attr_has_entity_name = True
-    _attr_name = None
-    _attr_should_poll = False
+    _attr_name = "Battery"
+    # native_value is a cheap local read of the value the vacuum updates, so let HA poll it
+    _attr_should_poll = True
 
     def __init__(
         self,
@@ -47,7 +48,7 @@ class BatterySensor(SensorEntity):
         self._attr_translation_key = translation_key
 
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, unique_id)},
+            identifiers={(DOMAIN, device_name)},
             name=device_name,
         )
 
