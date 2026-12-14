@@ -7,5 +7,5 @@
   "iot_class": "cloud_polling",
   "name": "Simple Wyze Vacuum",
   "requirements": ["wyze-sdk==2.3.7"],
-  "version": "1.9.6"
+  "version": "1.9.7"
 }
