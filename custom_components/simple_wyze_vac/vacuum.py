@@ -97,6 +97,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     def refresh(event_time):
         """Refresh"""
         for vac in vacs:
+            if vac.hass is None:  # not added yet (still on its first update)
+                continue
             vac.schedule_update_ha_state(force_refresh=True)
 
     if polling:

@@ -18,6 +18,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant import core
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import discovery
+from homeassistant.helpers import device_registry as dr
 
 from homeassistant.const import (
     CONF_USERNAME,
@@ -283,6 +284,16 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> boo
     # It's done by calling the `async_setup_entry` function in each platform module.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    # Drop devices this entry no longer creates, such as the separate
+    # "<name>_battery" device the battery sensor made before it moved onto
+    # the vacuum's device.
+    current = {(DOMAIN, pl["name"]) for pl in hass.data[WYZE_VACUUMS]}
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        if not device.identifiers & current:
+            _LOGGER.info("Removing stale device %s", device.name)
+            registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+
     entry.async_on_unload(entry.add_update_listener(update_listener))
     return True
 
@@ -303,6 +314,12 @@ async def async_unload_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> bo
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok
+
+async def async_remove_config_entry_device(hass, entry, device) -> bool:
+    """Let the UI delete a device, unless it is a vacuum still on the account."""
+    current = {(DOMAIN, pl["name"]) for pl in hass.data.get(WYZE_VACUUMS, [])}
+    return not device.identifiers & current
+
 
 async def update_listener(hass, entry):
     """Handle options update.
