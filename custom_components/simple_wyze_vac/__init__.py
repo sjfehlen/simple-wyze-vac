@@ -6,6 +6,8 @@ import ssl
 import tempfile
 import urllib.request
 
+import time
+
 from datetime import timedelta
 from functools import lru_cache
 
@@ -14,6 +16,7 @@ import homeassistant.helpers.config_validation as cv
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant import core
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import discovery
 
 from homeassistant.const import (
@@ -39,6 +42,7 @@ from .const import (
 
 
 from wyze_sdk import Client
+from wyze_sdk.errors import WyzeApiError, WyzeClientNotConnectedError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,9 +83,13 @@ def _patch_wyze_sdk_ssl() -> str | None:
         )
         return None
 
-    context = ssl._create_unverified_context()
-    with urllib.request.urlopen("https://cacerts.digicert.com/DigiCertGlobalRootCA.crt.pem", context=context) as response:
-        cert_data = response.read().decode('utf-8')
+    cert_data = ""
+    try:
+        context = ssl._create_unverified_context()
+        with urllib.request.urlopen("https://cacerts.digicert.com/DigiCertGlobalRootCA.crt.pem", context=context, timeout=15) as response:
+            cert_data = response.read().decode('utf-8')
+    except Exception as err:  # noqa: BLE001 - fall back to the plain system bundle
+        _LOGGER.warning("Could not download DigiCert Global Root CA (%s); using the system bundle as is", err)
 
     with open(bundle, 'r') as f:
         base_bundle = f.read()
@@ -103,6 +111,94 @@ def _patch_wyze_sdk_ssl() -> str | None:
 
 
 
+# Wyze rate-limits /api/user/login hard (HTTP 429). Never log in more often
+# than this; renew with the refresh token instead.
+MIN_LOGIN_INTERVAL = 15 * 60
+
+CONF_ACCESS_TOKEN = "access_token"
+CONF_REFRESH_TOKEN = "refresh_token"
+
+
+class WyzeLoginThrottled(Exception):
+    """A full login was skipped because the last one was too recent."""
+
+
+class WyzeSession:
+    """The one Wyze client of a config entry, renewed without hammering login.
+
+    Recovery order: refresh token first (separate endpoint, not the one Wyze
+    rate-limits), full login only if that fails and the last login is at least
+    MIN_LOGIN_INTERVAL old. Tokens are stored in the config entry so a restart
+    reuses them instead of logging in again.
+    """
+
+    def __init__(self, hass, entry, username, password, key_id, api_key, totp):
+        self.hass = hass
+        self.entry = entry
+        self._creds = dict(email=username, password=password, key_id=key_id, api_key=api_key, totp_key=totp)
+        self._lock = asyncio.Lock()
+        self._last_login = 0.0
+        self.client = None
+
+    def _client_from_tokens(self):
+        token = self.entry.data.get(CONF_ACCESS_TOKEN)
+        refresh = self.entry.data.get(CONF_REFRESH_TOKEN)
+        if not token or not refresh:
+            return None
+        return Client(token=token, refresh_token=refresh, **self._creds)
+
+    def _save_tokens(self):
+        data = {
+            **self.entry.data,
+            CONF_ACCESS_TOKEN: self.client._token,
+            CONF_REFRESH_TOKEN: self.client._refresh_token,
+        }
+        if data != dict(self.entry.data):
+            self.hass.config_entries.async_update_entry(self.entry, data=data)
+
+    async def _login(self):
+        since = time.monotonic() - self._last_login
+        if self._last_login and since < MIN_LOGIN_INTERVAL:
+            raise WyzeLoginThrottled(
+                f"last Wyze login was {int(since)}s ago; waiting {MIN_LOGIN_INTERVAL}s between logins"
+            )
+        self._last_login = time.monotonic()
+        _LOGGER.warning("Logging in to Wyze with email and password")
+        self.client = await self.hass.async_add_executor_job(lambda: Client(**self._creds))
+        self._save_tokens()
+
+    async def async_start(self):
+        """Connect at setup: stored tokens if there are any, login otherwise."""
+        self.client = await self.hass.async_add_executor_job(self._client_from_tokens)
+        if self.client is None:
+            await self._login()
+
+    async def async_recover(self, failed_client=None):
+        """Renew the session after an API error and return the new client."""
+        async with self._lock:
+            # Another entity already renewed it while we waited for the lock.
+            if failed_client is not None and self.client is not failed_client:
+                return self.client
+            try:
+                await self.hass.async_add_executor_job(self.client.refresh_token)
+                _LOGGER.info("Refreshed the Wyze access token")
+                self._save_tokens()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Wyze token refresh failed (%s); falling back to a full login", err)
+                await self._login()
+            return self.client
+
+    async def async_call(self, func):
+        """Run func(client) in the executor, renewing the session once on an auth error."""
+        client = self.client
+        try:
+            return await self.hass.async_add_executor_job(func, client)
+        except (WyzeApiError, WyzeClientNotConnectedError) as err:
+            _LOGGER.info("Wyze API error (%s); renewing the session", err)
+            client = await self.async_recover(client)
+            return await self.hass.async_add_executor_job(func, client)
+
+
 def _safe_remaining(supply):
     """Return remaining hours, or None if the vacuum reports no usage data."""
     try:
@@ -122,9 +218,19 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> boo
     api_key = entry.data.get(CONF_API_KEY)
     totp = entry.data.get(CONF_TOTP) if entry.data.get(CONF_TOTP) else None
 
-    client = await hass.async_add_executor_job(Client, None, None, username, password, key_id, api_key, totp)
+    session = WyzeSession(hass, entry, username, password, key_id, api_key, totp)
+    try:
+        await session.async_start()
+        # Also proves stored tokens still work (renews them if not).
+        device_list = await session.async_call(lambda c: c.vacuums.list())
+    except Exception as err:  # noqa: BLE001
+        # ConfigEntryNotReady makes HA retry setup with backoff, instead of
+        # leaving the entry dead in setup_error until someone reloads it.
+        raise ConfigEntryNotReady(f"Could not reach Wyze: {err}") from err
+    client = session.client
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = client
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = session
+    hass.data.setdefault(f"{DOMAIN}_options", {})[entry.entry_id] = dict(entry.options)
 
     hass.data[WYZE_VACUUMS] = []
 
@@ -137,7 +243,6 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> boo
     hass.data[WYZE_SCAN_INTERVAL] = entry.options.get(CONF_SCAN_INTERVAL)
     hass.data[WYZE_ACTIVE_SCAN_INTERVAL] = entry.options.get(CONF_ACTIVE_SCAN_INTERVAL)
 
-    device_list = await hass.async_add_executor_job(client.vacuums.list)
     for device in device_list:
         _LOGGER.info(
             "Discovered Wyze device on account: %s with ID %s",
@@ -145,7 +250,7 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> boo
             device.mac,
         )
 
-        vac_info = await hass.async_add_executor_job(lambda: client.vacuums.info(device_mac=device.mac))
+        vac_info = await session.async_call(lambda c: c.vacuums.info(device_mac=device.mac))
 
         try:
             rooms = []
@@ -200,7 +305,14 @@ async def async_unload_entry(hass: core.HomeAssistant, entry: ConfigEntry) -> bo
     return unload_ok
 
 async def update_listener(hass, entry):
-    """Handle options update."""
+    """Handle options update.
+
+    Also fires when WyzeSession stores renewed tokens in entry.data; only an
+    options change needs a reload.
+    """
+    seen = hass.data.setdefault(f"{DOMAIN}_options", {})
+    if seen.get(entry.entry_id) == dict(entry.options):
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 class SWVRoomManager:

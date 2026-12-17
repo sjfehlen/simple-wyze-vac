@@ -71,7 +71,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     polling = hass.data[CONF_POLLING]
     totp = hass.data[CONF_TOTP]
 
-    client = hass.data[DOMAIN][config_entry.entry_id]
+    session = hass.data[DOMAIN][config_entry.entry_id]
     
     def parse_interval(value, default):
         if isinstance(value, timedelta):
@@ -92,7 +92,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
     vacs = []
     for pl in hass.data[WYZE_VACUUMS]:
-        vacs.append(WyzeVac(client, pl, username, password, key_id, api_key, totp, polling, scan_interval, active_scan_interval))
+        vacs.append(WyzeVac(session, pl, username, password, key_id, api_key, totp, polling, scan_interval, active_scan_interval))
 
     def refresh(event_time):
         """Refresh"""
@@ -118,8 +118,9 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
 class WyzeVac(StateVacuumEntity):
 
-    def __init__(self, client, pl, username, password, key_id, api_key, totp, polling, scan_interval, active_scan_interval=DEFAULT_ACTIVE_SCAN_INTERVAL):
-        self._client = client
+    def __init__(self, session, pl, username, password, key_id, api_key, totp, polling, scan_interval, active_scan_interval=DEFAULT_ACTIVE_SCAN_INTERVAL):
+        self._session = session
+        self._client = session.client
         self._vac_mac = pl["mac"]
         self._model = pl["model"]
         self._last_mode = VacuumActivity.DOCKED
@@ -237,8 +238,8 @@ class WyzeVac(StateVacuumEntity):
         return data
 
     async def get_new_client(self):
-        _LOGGER.warn("Refreshing Wyze Client. Do this sparingly to be prevent lockout.")
-        self._client = await self.hass.async_add_executor_job(lambda: Client(email=self._username, password=self._password, key_id=self._key_id, api_key=self._api_key, totp_key=self._totp))
+        """Renew the shared Wyze session: refresh token first, throttled login as a last resort."""
+        self._client = await self._session.async_recover(self._client)
 
     async def async_start(self, **kwargs):
         try:
@@ -358,11 +359,13 @@ class WyzeVac(StateVacuumEntity):
 
         # Get vacuum states
         try:
-            vacuum = await self.hass.async_add_executor_job(lambda: self._client.vacuums.info(device_mac=self._vac_mac))
-        except (WyzeApiError, WyzeClientNotConnectedError) as e:
-            _LOGGER.warn("Received WyzeApiError")
-            await self.get_new_client()
-            vacuum = await self.hass.async_add_executor_job(lambda: self._client.vacuums.info(device_mac=self._vac_mac))            
+            vacuum = await self._session.async_call(lambda c: c.vacuums.info(device_mac=self._vac_mac))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not update Wyze vacuum, will retry next poll: %s", err)
+            self._attr_available = False
+            return
+        self._client = self._session.client
+        self._attr_available = True
 
         # Get vacuum mode
         if vacuum.mode in [VacuumMode.SWEEPING, VacuumMode.CLEANING, VacuumMode.QUICK_MAPPING_MAPPING]:
@@ -430,13 +433,13 @@ class WyzeVac(StateVacuumEntity):
             return f"{seconds // 31536000}y"
         
     async def get_last_map(self):
+        # No extra info() call just to probe the token: async_call renews it if needed.
         try:
-            vacuum = await self.hass.async_add_executor_job(lambda: self._client.vacuums.info(device_mac=self._vac_mac))
-        except (WyzeApiError, WyzeClientNotConnectedError) as e:
-            _LOGGER.warn("Received WyzeApiError")
-            await self.get_new_client()
-        finally:
-            maps = await self.hass.async_add_executor_job(lambda: self._client.vacuums.get_maps(device_mac=self._vac_mac))
+            maps = await self._session.async_call(lambda c: c.vacuums.get_maps(device_mac=self._vac_mac))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not fetch Wyze maps: %s", err)
+            return
+        self._client = self._session.client
             
         latest = None
         try:
